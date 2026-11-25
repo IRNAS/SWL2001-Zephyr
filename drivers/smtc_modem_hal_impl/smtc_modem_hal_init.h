@@ -101,6 +101,9 @@ void smtc_modem_hal_init(const struct device *lr11xx, struct smtc_modem_hal_cb *
  */
 void smtc_modem_hal_irq_reset_radio_irq(void);
 
+/* Quiesce deferred modem radio/timer callbacks and confirm chip standby. */
+int smtc_modem_hal_quiesce_radio(void);
+
 #ifdef __cplusplus
 }
 #endif

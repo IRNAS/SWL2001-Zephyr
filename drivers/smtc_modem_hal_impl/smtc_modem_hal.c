@@ -58,6 +58,7 @@ K_WORK_DEFINE(prv_smtc_modem_hal_timer_work, prv_smtc_modem_hal_timer_work_handl
 static void *prv_smtc_modem_hal_radio_irq_context;
 static void (*prv_smtc_modem_hal_radio_irq_callback)(void *context);
 static bool prv_skip_next_radio_irq;
+static atomic_t prv_radio_quiescing;
 
 /* ------------ Initialization ------------
  *
@@ -178,7 +179,9 @@ static void prv_smtc_modem_hal_timer_work_handler(struct k_work *work)
 {
 	ARG_UNUSED(work);
 
-	prv_smtc_modem_hal_timer_callback(prv_smtc_modem_hal_timer_context);
+	if (!atomic_get(&prv_radio_quiescing)) {
+		prv_smtc_modem_hal_timer_callback(prv_smtc_modem_hal_timer_context);
+	}
 }
 
 /**
@@ -190,7 +193,7 @@ static void prv_smtc_modem_hal_timer_handler(struct k_timer *timer)
 {
 	ARG_UNUSED(timer);
 
-	if (prv_modem_irq_enabled) {
+	if (prv_modem_irq_enabled && !atomic_get(&prv_radio_quiescing)) {
 		/* We have to execute this from a thread and not from irq since SPI transactions to
 		 * lr11xx may be performed. */
 		k_work_submit(&prv_smtc_modem_hal_timer_work);
@@ -447,6 +450,9 @@ int32_t smtc_modem_hal_get_signed_random_nb_in_range(const int32_t val_1, const 
  */
 void prv_lr11xx_event_cb(const struct device *dev)
 {
+	if (atomic_get(&prv_radio_quiescing)) {
+		return;
+	}
 	/* This logic is based on our understanding of section 5.24 of the porting guide.
 	 * NOTE:
 	 * In simple (init, join, uplink) tests smtc_modem_hal_radio_irq_clear_pending is
@@ -466,6 +472,7 @@ void prv_lr11xx_event_cb(const struct device *dev)
 
 void smtc_modem_hal_irq_config_radio_irq(void (*callback)(void *context), void *context)
 {
+	atomic_clear(&prv_radio_quiescing);
 	/* save callback function and context */
 	prv_smtc_modem_hal_radio_irq_context = context;
 	prv_smtc_modem_hal_radio_irq_callback = callback;
@@ -477,9 +484,52 @@ void smtc_modem_hal_irq_config_radio_irq(void (*callback)(void *context), void *
 
 void smtc_modem_hal_irq_reset_radio_irq(void)
 {
+	prv_skip_next_radio_irq = false;
+	atomic_clear(&prv_radio_quiescing);
 	lr11xx_board_disable_interrupt(prv_lr11xx_dev);
 	lr11xx_board_attach_interrupt(prv_lr11xx_dev, prv_lr11xx_event_cb);
 	lr11xx_board_enable_interrupt(prv_lr11xx_dev);
+}
+
+/* Thread-only handover barrier. RangerEdge uses the board's system workqueue.
+ * Drain both callback sources before a new owner can configure the chip. */
+int smtc_modem_hal_quiesce_radio(void)
+{
+#if defined(CONFIG_LR11XX_EVENT_TRIGGER_GLOBAL_THREAD)
+	if (!prv_lr11xx_dev || k_is_in_isr() ||
+	    k_current_get() == k_work_queue_thread_get(&k_sys_work_q)) {
+		return -EWOULDBLOCK;
+	}
+	atomic_set(&prv_radio_quiescing, 1);
+	const struct lr11xx_hal_context_cfg_t *cfg = prv_lr11xx_dev->config;
+	struct lr11xx_hal_context_data_t *data = prv_lr11xx_dev->data;
+	int err = gpio_pin_interrupt_configure_dt(&cfg->event, GPIO_INT_DISABLE);
+	/* Detach the GPIO callback before draining: the board callback can otherwise
+	 * re-enable its source on a falling edge. */
+	int removed = gpio_remove_callback(cfg->event.port, &data->event_cb);
+	if (removed) {
+		err = removed;
+	}
+	struct k_work_sync timer_sync;
+	struct k_work_sync radio_sync;
+	k_work_cancel_sync(&prv_smtc_modem_hal_timer_work, &timer_sync);
+	k_work_cancel_sync(&data->work, &radio_sync);
+	lr11xx_board_attach_interrupt(prv_lr11xx_dev, NULL);
+	if (!removed && gpio_add_callback(cfg->event.port, &data->event_cb)) {
+		err = -EIO;
+	}
+	if (gpio_pin_interrupt_configure_dt(&cfg->event, GPIO_INT_DISABLE)) {
+		err = -EIO;
+	}
+	if (lr11xx_system_set_standby(prv_lr11xx_dev, LR11XX_SYSTEM_STANDBY_CFG_RC) ||
+	    lr11xx_system_clear_irq_status(prv_lr11xx_dev, LR11XX_SYSTEM_IRQ_ALL_MASK)) {
+		err = -EIO;
+	}
+	return err ? -EIO : 0;
+#else
+	/* No unverified handover on another board's IRQ threading configuration. */
+	return -ENOTSUP;
+#endif
 }
 
 void smtc_modem_hal_radio_irq_clear_pending(void)
