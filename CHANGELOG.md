@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ## [Unreleased]
 
+### Added
+
+-   Add `smtc_modem_hal_quiesce_radio()` to stop modem radio and timer callbacks and put the LR11xx in standby before another owner takes the radio.
+
 ### Changed
 
 -   Change development form the dev/master model to trunk-based development. CIs were updated.
