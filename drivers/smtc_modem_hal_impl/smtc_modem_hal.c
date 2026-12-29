@@ -484,7 +484,6 @@ void smtc_modem_hal_irq_config_radio_irq(void (*callback)(void *context), void *
 
 void smtc_modem_hal_irq_reset_radio_irq(void)
 {
-	prv_skip_next_radio_irq = false;
 	atomic_clear(&prv_radio_quiescing);
 	lr11xx_board_disable_interrupt(prv_lr11xx_dev);
 	lr11xx_board_attach_interrupt(prv_lr11xx_dev, prv_lr11xx_event_cb);
@@ -514,6 +513,11 @@ int smtc_modem_hal_quiesce_radio(void)
 	struct k_work_sync radio_sync;
 	k_work_cancel_sync(&prv_smtc_modem_hal_timer_work, &timer_sync);
 	k_work_cancel_sync(&data->work, &radio_sync);
+	/* The radio planner requests a skip of the next radio IRQ when it aborts a radio task.
+	 * This function discards that IRQ, so drop the request. Left set, it swallows the first
+	 * radio IRQ after smtc_modem_hal_irq_reset_radio_irq() or smtc_modem_init(). The cancels
+	 * above guarantee that no running callback can set it again. */
+	prv_skip_next_radio_irq = false;
 	lr11xx_board_attach_interrupt(prv_lr11xx_dev, NULL);
 	if (!removed && gpio_add_callback(cfg->event.port, &data->event_cb)) {
 		err = -EIO;
