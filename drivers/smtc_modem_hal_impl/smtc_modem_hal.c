@@ -538,8 +538,10 @@ void smtc_modem_hal_irq_reset_radio_irq(void)
 }
 
 #ifdef CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE
-/* Thread-only handover barrier. RangerEdge uses the board's system workqueue.
- * Drain both callback sources before a new owner can configure the chip. */
+/* smtc_modem_hal_init.h documents the rules for callers. With
+ * CONFIG_LR11XX_EVENT_TRIGGER_GLOBAL_THREAD, the HAL timer work and the LR11xx event work both run
+ * on the system workqueue. The function drains both before another owner configures the LR11xx,
+ * so it must not run on that workqueue itself. */
 int smtc_modem_hal_quiesce_radio(void)
 {
 #if defined(CONFIG_LR11XX_EVENT_TRIGGER_GLOBAL_THREAD)
@@ -579,7 +581,7 @@ int smtc_modem_hal_quiesce_radio(void)
 	}
 	return err ? -EIO : 0;
 #else
-	/* No unverified handover on another board's IRQ threading configuration. */
+	/* The drain above covers only the system workqueue, so refuse other event triggers. */
 	return -ENOTSUP;
 #endif
 }

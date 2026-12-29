@@ -8,11 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ### Added
 
--   Add `smtc_modem_hal_quiesce_radio()` to stop modem radio and timer callbacks and put the LR11xx in standby before another owner takes the radio.
+-   Add the `CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE` option, disabled by default. It adds `smtc_modem_hal_quiesce_radio()`, which stops the modem timer and radio IRQ callbacks and puts the LR11xx in standby, so that application code can drive the radio directly. The README lists the rules for callers. With the option disabled, the HAL compiles to the same code as in v1.5.0.
 
 ### Changed
 
--   Change development form the dev/master model to trunk-based development. CIs were updated.
+-   Change development from the dev/master model to trunk-based development. CIs were updated.
+-   Rename the radio planner debug define `RP_STAT_PRINT_ENBALE` to `RP_STAT_PRINT_ENABLE`. A build that still defines the old name no longer compiles `rp_stats_print()`.
+
+### Fixed
+
+-   Fix a lost radio IRQ after `smtc_modem_hal_quiesce_radio()` and `smtc_modem_init()`. If the radio planner had aborted a radio task before the handover, the HAL skipped the first radio IRQ after the new initialization, for example the TX_DONE of a join request.
 
 ## [1.5.0] - 2026-08-31
 
