@@ -6,9 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-29
+
+### Added
+
+-   Add the `CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE` option, disabled by default. It adds `smtc_modem_hal_quiesce_radio()`, which stops the modem timer and radio IRQ callbacks and puts the LR11xx in standby, so that application code can drive the radio directly. The README lists the rules for callers. With the option disabled, the HAL compiles to the same code as in v1.5.0.
+
 ### Changed
 
--   Change development form the dev/master model to trunk-based development. CIs were updated.
+-   Change development from the dev/master model to trunk-based development. CIs were updated.
+-   Rename the radio planner debug define `RP_STAT_PRINT_ENBALE` to `RP_STAT_PRINT_ENABLE`. A build that still defines the old name no longer compiles `rp_stats_print()`.
+
+### Fixed
+
+-   Fix a lost radio IRQ after `smtc_modem_hal_quiesce_radio()` and `smtc_modem_init()`. If the radio planner had aborted a radio task before the handover, the HAL skipped the first radio IRQ after the new initialization, for example the TX_DONE of a join request.
 
 ## [1.5.0] - 2026-08-31
 
@@ -102,7 +113,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
     -   stream
     -   tx_rx_continuous
 
-[Unreleased]: https://github.com/IRNAS/SWL2001-Zephyr/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/IRNAS/SWL2001-Zephyr/compare/v1.6.0...HEAD
+
+[1.6.0]: https://github.com/IRNAS/SWL2001-Zephyr/compare/v1.5.0...v1.6.0
 
 [1.5.0]: https://github.com/IRNAS/SWL2001-Zephyr/compare/v1.4.2...v1.5.0
 

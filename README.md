@@ -61,6 +61,7 @@ LORA_BASICS_MODEM_D2D
 LORA_BASICS_MODEM_FILE_UPLOAD
 LORA_BASICS_MODEM_MULTICAST
 LORA_BASICS_MODEM_PERSISTENT_JOIN_SESSION
+LORA_BASICS_MODEM_RADIO_QUIESCE
 LORA_BASICS_MODEM_STREAM
 LORA_BASICS_MODEM_TIME_SYNC
 LORA_BASICS_MODEM_USE_GNSS
@@ -72,6 +73,39 @@ that is not enabled (a compile-time error would be preferred, but alas).
 Additional logging from the `smtc_app` module can be adjusted with the `CONFIG_SMTC_APP_LOG_LEVEL_*`
 config. The `printers` are enabled by default if either `LOG` or `PRINTK` are enabled. If they are
 not needed, set `CONFIG_LORA_BASICS_MODEM_PRINTERS=n`.
+
+### Direct radio access with radio quiesce
+
+`LORA_BASICS_MODEM_RADIO_QUIESCE` enables `smtc_modem_hal_quiesce_radio()` in
+`smtc_modem_hal_init.h`. An application that drives the LR11xx directly between modem operations
+calls it to stop LoRa Basics Modem (LBM) from using the radio. Without the option, the HAL is built
+without the function, and a call to it fails to compile with a message that names the option.
+
+The function needs `CONFIG_LR11XX_EVENT_TRIGGER_GLOBAL_THREAD=y`, the LR11xx driver default. With
+another event trigger it returns `-ENOTSUP`.
+
+A handover follows these steps. No other LBM call may run in parallel with them. The simplest way is
+to make all LBM calls from the same thread.
+
+1. Suspend the modem with `smtc_modem_suspend_before_user_radio_access()`.
+2. Call `smtc_modem_hal_quiesce_radio()`. Do not call it from an ISR, from the system workqueue or
+   from a callback that LBM calls, such as a modem event callback. It returns 0 on success,
+   `-EWOULDBLOCK` when it is called from an ISR, from the system workqueue or before
+   `smtc_modem_hal_init()`, `-ENOTSUP` with another event trigger and `-EIO` when a GPIO or LR11xx
+   call fails.
+3. Use the radio. Do not run the LBM engine and do not call other LBM functions in the meantime.
+   Many of them enable the LR11xx event pin interrupt again.
+4. Clear the LR11xx IRQ flags, for example by calling `smtc_modem_hal_quiesce_radio()` again. Then
+   call `smtc_modem_hal_irq_reset_radio_irq()` and `smtc_modem_resume_after_user_radio_access()`.
+   The other way back is to initialize the modem again with `smtc_modem_init()`. Until one of these
+   calls, the HAL drops the timer and radio IRQ callbacks of LBM.
+
+The HAL does not tell LBM about the callbacks that it drops, so an LBM radio task that is still
+running when the radio is quiesced never ends. The suspend in step 1 takes the radio from LBM first.
+If you skip step 1, hand the radio back with `smtc_modem_init()`, not with step 4.
+
+The comment on `smtc_modem_hal_quiesce_radio()` in `smtc_modem_hal_init.h` describes the function in
+full.
 
 ## SWL2001 Development instructions
 

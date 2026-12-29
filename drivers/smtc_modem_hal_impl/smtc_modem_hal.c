@@ -168,7 +168,7 @@ uint32_t smtc_modem_hal_get_radio_irq_timestamp_in_100us(void)
 }
 
 /* ------------ Timer management ------------*/
-
+#ifndef CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE /* The quiesce variants are further down. */
 /**
  * @brief Called when the prv_smtc_modem_hal_timer_work is submitted.
  *
@@ -196,7 +196,7 @@ static void prv_smtc_modem_hal_timer_handler(struct k_timer *timer)
 		k_work_submit(&prv_smtc_modem_hal_timer_work);
 	}
 };
-
+#endif /* !CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE */
 void smtc_modem_hal_start_timer(const uint32_t milliseconds, void (*callback)(void *context),
 				void *context)
 {
@@ -437,6 +437,50 @@ int32_t smtc_modem_hal_get_signed_random_nb_in_range(const int32_t val_1, const 
 
 /* ------------ Radio env management ------------*/
 
+#ifdef CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE
+
+/* Set by smtc_modem_hal_quiesce_radio(). Cleared by smtc_modem_hal_irq_reset_radio_irq() and
+ * smtc_modem_hal_irq_config_radio_irq(). While it is set, the HAL drops the timer and radio event
+ * callbacks of the modem stack. */
+static atomic_t prv_radio_quiescing;
+
+/* These two timer handlers replace the ones in the timer management section and add the
+ * prv_radio_quiescing check. The handlers there stay as they are and no line above the assert in
+ * smtc_modem_hal_assert_fail() moves, so a build without this option compiles to the v1.5.0
+ * object code, including the line numbers that its asserts print. */
+
+/**
+ * @brief Called when the prv_smtc_modem_hal_timer_work is submitted.
+ *
+ * Calls the callback that was requested by the smtc modem stack, unless the radio is quiesced.
+ */
+static void prv_smtc_modem_hal_timer_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	if (!atomic_get(&prv_radio_quiescing)) {
+		prv_smtc_modem_hal_timer_callback(prv_smtc_modem_hal_timer_context);
+	}
+}
+
+/**
+ * @brief Called when the prv_smtc_modem_hal_timer expires.
+ *
+ * Submits the prv_smtc_modem_hal_timer_work to handle the callback, unless the radio is quiesced.
+ */
+static void prv_smtc_modem_hal_timer_handler(struct k_timer *timer)
+{
+	ARG_UNUSED(timer);
+
+	if (prv_modem_irq_enabled && !atomic_get(&prv_radio_quiescing)) {
+		/* We have to execute this from a thread and not from irq since SPI transactions to
+		 * lr11xx may be performed. */
+		k_work_submit(&prv_smtc_modem_hal_timer_work);
+	}
+}
+
+#endif /* CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE */
+
 /**
  * @brief Called when the lr11xx event pin interrupt is triggered.
  *
@@ -447,6 +491,11 @@ int32_t smtc_modem_hal_get_signed_random_nb_in_range(const int32_t val_1, const 
  */
 void prv_lr11xx_event_cb(const struct device *dev)
 {
+#ifdef CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE
+	if (atomic_get(&prv_radio_quiescing)) {
+		return;
+	}
+#endif /* CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE */
 	/* This logic is based on our understanding of section 5.24 of the porting guide.
 	 * NOTE:
 	 * In simple (init, join, uplink) tests smtc_modem_hal_radio_irq_clear_pending is
@@ -466,6 +515,9 @@ void prv_lr11xx_event_cb(const struct device *dev)
 
 void smtc_modem_hal_irq_config_radio_irq(void (*callback)(void *context), void *context)
 {
+#ifdef CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE
+	atomic_clear(&prv_radio_quiescing);
+#endif /* CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE */
 	/* save callback function and context */
 	prv_smtc_modem_hal_radio_irq_context = context;
 	prv_smtc_modem_hal_radio_irq_callback = callback;
@@ -477,10 +529,118 @@ void smtc_modem_hal_irq_config_radio_irq(void (*callback)(void *context), void *
 
 void smtc_modem_hal_irq_reset_radio_irq(void)
 {
+#ifdef CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE
+	atomic_clear(&prv_radio_quiescing);
+#endif /* CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE */
 	lr11xx_board_disable_interrupt(prv_lr11xx_dev);
 	lr11xx_board_attach_interrupt(prv_lr11xx_dev, prv_lr11xx_event_cb);
 	lr11xx_board_enable_interrupt(prv_lr11xx_dev);
 }
+
+#ifdef CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE
+#if defined(CONFIG_LR11XX_EVENT_TRIGGER_GLOBAL_THREAD)
+static struct gpio_callback prv_quiesce_event_cb;
+
+/* smtc_modem_hal_quiesce_radio() registers this quiesce callback in place of the GPIO callback of
+ * the LR11xx driver while it runs. The event pin interrupt is level triggered. A callback for it
+ * must change the interrupt configuration of the pin, or the GPIO ISR does not return while the pin
+ * stays at the trigger level. The driver's GPIO callback enables the opposite level and, if the pin
+ * is active, queues LR11xx event work. The quiesce callback disables the interrupt and queues
+ * nothing. */
+static void prv_quiesce_event_callback(const struct device *port, struct gpio_callback *cb,
+				       gpio_port_pins_t pins)
+{
+	ARG_UNUSED(port);
+	ARG_UNUSED(cb);
+	ARG_UNUSED(pins);
+
+	const struct lr11xx_hal_context_cfg_t *cfg = prv_lr11xx_dev->config;
+
+	/* A GPIO callback has no caller to report an error to. */
+	(void)gpio_pin_interrupt_configure_dt(&cfg->event, GPIO_INT_DISABLE);
+}
+
+/* Replace old_cb, a GPIO callback of the event pin, with new_cb. The function keeps interrupts
+ * locked from the removal to the addition, so that the GPIO ISR cannot run while neither callback
+ * is registered. Returns 0 on success or the negative errno of the GPIO call that failed. After a
+ * failure, new_cb is not registered, and old_cb stays registered if it was. gpio_add_callback()
+ * cannot fail with drivers that use gpio_manage_callback(), such as gpio_nrfx. */
+static int prv_swap_event_callback(struct gpio_callback *old_cb, struct gpio_callback *new_cb)
+{
+	const struct lr11xx_hal_context_cfg_t *cfg = prv_lr11xx_dev->config;
+	unsigned int key = irq_lock();
+	int err = gpio_remove_callback(cfg->event.port, old_cb);
+
+	if (err == 0) {
+		err = gpio_add_callback(cfg->event.port, new_cb);
+		if (err != 0) {
+			/* err already reports the failed addition. */
+			(void)gpio_add_callback(cfg->event.port, old_cb);
+		}
+	}
+	irq_unlock(key);
+	return err;
+}
+#endif /* CONFIG_LR11XX_EVENT_TRIGGER_GLOBAL_THREAD */
+
+/* smtc_modem_hal_init.h documents the rules for callers. With
+ * CONFIG_LR11XX_EVENT_TRIGGER_GLOBAL_THREAD, the HAL timer work and the LR11xx event work both run
+ * on the system workqueue. The function drains both before another owner configures the LR11xx,
+ * so it must not run on that workqueue itself. */
+int smtc_modem_hal_quiesce_radio(void)
+{
+#if defined(CONFIG_LR11XX_EVENT_TRIGGER_GLOBAL_THREAD)
+	if (!prv_lr11xx_dev || k_is_in_isr() ||
+	    k_current_get() == k_work_queue_thread_get(&k_sys_work_q)) {
+		return -EWOULDBLOCK;
+	}
+	atomic_set(&prv_radio_quiescing, 1);
+	const struct lr11xx_hal_context_cfg_t *cfg = prv_lr11xx_dev->config;
+	struct lr11xx_hal_context_data_t *data = prv_lr11xx_dev->data;
+	int err = gpio_pin_interrupt_configure_dt(&cfg->event, GPIO_INT_DISABLE);
+	/* An LBM callback that is still running can enable the event pin interrupt again through
+	 * smtc_modem_hal_enable_modem_irq() while the cancels below wait. The driver's GPIO
+	 * callback also enables it again if it runs for a latch from just before the disable above.
+	 * If the driver's GPIO callback were registered then, it could queue LR11xx event work
+	 * after the cancels. With no GPIO callback registered, the GPIO ISR would not return while
+	 * the pin stays at the trigger level. So the quiesce callback replaces the driver's GPIO
+	 * callback until the end of this function. If the driver's GPIO callback is not registered,
+	 * the swap fails and the function goes on without the quiesce callback. */
+	gpio_init_callback(&prv_quiesce_event_cb, prv_quiesce_event_callback, BIT(cfg->event.pin));
+	int swap_err = prv_swap_event_callback(&data->event_cb, &prv_quiesce_event_cb);
+	if (swap_err != 0) {
+		err = swap_err;
+	}
+	struct k_work_sync timer_sync;
+	struct k_work_sync radio_sync;
+	k_work_cancel_sync(&prv_smtc_modem_hal_timer_work, &timer_sync);
+	k_work_cancel_sync(&data->work, &radio_sync);
+	/* The radio planner requests a skip of the next radio IRQ when it aborts a radio task.
+	 * This function discards that IRQ, so drop the request. Left set, it swallows the first
+	 * radio IRQ after smtc_modem_hal_irq_reset_radio_irq() or smtc_modem_init(). The cancels
+	 * above guarantee that no running callback can set it again. */
+	prv_skip_next_radio_irq = false;
+	lr11xx_board_attach_interrupt(prv_lr11xx_dev, NULL);
+	if (gpio_pin_interrupt_configure_dt(&cfg->event, GPIO_INT_DISABLE)) {
+		err = -EIO;
+	}
+	if (lr11xx_system_set_standby(prv_lr11xx_dev, LR11XX_SYSTEM_STANDBY_CFG_RC) ||
+	    lr11xx_system_clear_irq_status(prv_lr11xx_dev, LR11XX_SYSTEM_IRQ_ALL_MASK)) {
+		err = -EIO;
+	}
+	/* The cancels are done, the HAL drops new LBM callbacks and the event pin interrupt is
+	 * disabled, so the driver's GPIO callback cannot queue LR11xx event work once it is back.
+	 * After a failed first swap there is nothing to swap back. */
+	if (swap_err == 0 && prv_swap_event_callback(&prv_quiesce_event_cb, &data->event_cb) != 0) {
+		err = -EIO;
+	}
+	return err ? -EIO : 0;
+#else
+	/* The drain above covers only the system workqueue, so refuse other event triggers. */
+	return -ENOTSUP;
+#endif
+}
+#endif /* CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE */
 
 void smtc_modem_hal_radio_irq_clear_pending(void)
 {

@@ -25,6 +25,17 @@ config LORA_BASICS_MODEM_PERSISTENT_JOIN_SESSION
     help
       Preserve a valid LoRaWAN join session and frame counters across device reboots.
 
+config LORA_BASICS_MODEM_RADIO_QUIESCE
+    bool "Enable radio quiesce for direct LR11xx access"
+    default n
+    help
+      Add smtc_modem_hal_quiesce_radio() to smtc_modem_hal_init.h. The function stops the HAL
+      from running the modem timer and radio callbacks and puts the LR11xx in standby, so that
+      application code can drive the LR11xx directly between modem operations. It needs
+      LR11XX_EVENT_TRIGGER_GLOBAL_THREAD, the LR11xx driver default, and returns -ENOTSUP with
+      another event trigger. When disabled, the HAL contains none of this code and a call to the
+      function stops the build.
+
 config LORA_BASICS_MODEM_USE_GNSS
     bool "Enable gnss almanac update features"
     default n
