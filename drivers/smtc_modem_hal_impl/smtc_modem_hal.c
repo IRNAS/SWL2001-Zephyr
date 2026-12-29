@@ -538,6 +538,51 @@ void smtc_modem_hal_irq_reset_radio_irq(void)
 }
 
 #ifdef CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE
+#if defined(CONFIG_LR11XX_EVENT_TRIGGER_GLOBAL_THREAD)
+static struct gpio_callback prv_quiesce_event_cb;
+
+/* smtc_modem_hal_quiesce_radio() registers this quiesce callback in place of the GPIO callback of
+ * the LR11xx driver while it runs. The event pin interrupt is level triggered. A callback for it
+ * must change the interrupt configuration of the pin, or the GPIO ISR does not return while the pin
+ * stays at the trigger level. The driver's GPIO callback enables the opposite level and, if the pin
+ * is active, queues LR11xx event work. The quiesce callback disables the interrupt and queues
+ * nothing. */
+static void prv_quiesce_event_callback(const struct device *port, struct gpio_callback *cb,
+				       gpio_port_pins_t pins)
+{
+	ARG_UNUSED(port);
+	ARG_UNUSED(cb);
+	ARG_UNUSED(pins);
+
+	const struct lr11xx_hal_context_cfg_t *cfg = prv_lr11xx_dev->config;
+
+	/* A GPIO callback has no caller to report an error to. */
+	(void)gpio_pin_interrupt_configure_dt(&cfg->event, GPIO_INT_DISABLE);
+}
+
+/* Replace old_cb, a GPIO callback of the event pin, with new_cb. The function keeps interrupts
+ * locked from the removal to the addition, so that the GPIO ISR cannot run while neither callback
+ * is registered. Returns 0 on success or the negative errno of the GPIO call that failed. After a
+ * failure, new_cb is not registered, and old_cb stays registered if it was. gpio_add_callback()
+ * cannot fail with drivers that use gpio_manage_callback(), such as gpio_nrfx. */
+static int prv_swap_event_callback(struct gpio_callback *old_cb, struct gpio_callback *new_cb)
+{
+	const struct lr11xx_hal_context_cfg_t *cfg = prv_lr11xx_dev->config;
+	unsigned int key = irq_lock();
+	int err = gpio_remove_callback(cfg->event.port, old_cb);
+
+	if (err == 0) {
+		err = gpio_add_callback(cfg->event.port, new_cb);
+		if (err != 0) {
+			/* err already reports the failed addition. */
+			(void)gpio_add_callback(cfg->event.port, old_cb);
+		}
+	}
+	irq_unlock(key);
+	return err;
+}
+#endif /* CONFIG_LR11XX_EVENT_TRIGGER_GLOBAL_THREAD */
+
 /* smtc_modem_hal_init.h documents the rules for callers. With
  * CONFIG_LR11XX_EVENT_TRIGGER_GLOBAL_THREAD, the HAL timer work and the LR11xx event work both run
  * on the system workqueue. The function drains both before another owner configures the LR11xx,
@@ -553,11 +598,18 @@ int smtc_modem_hal_quiesce_radio(void)
 	const struct lr11xx_hal_context_cfg_t *cfg = prv_lr11xx_dev->config;
 	struct lr11xx_hal_context_data_t *data = prv_lr11xx_dev->data;
 	int err = gpio_pin_interrupt_configure_dt(&cfg->event, GPIO_INT_DISABLE);
-	/* Detach the GPIO callback before draining: the board callback can otherwise
-	 * re-enable its source on a falling edge. */
-	int removed = gpio_remove_callback(cfg->event.port, &data->event_cb);
-	if (removed) {
-		err = removed;
+	/* An LBM callback that is still running can enable the event pin interrupt again through
+	 * smtc_modem_hal_enable_modem_irq() while the cancels below wait. The driver's GPIO
+	 * callback also enables it again if it runs for a latch from just before the disable above.
+	 * If the driver's GPIO callback were registered then, it could queue LR11xx event work
+	 * after the cancels. With no GPIO callback registered, the GPIO ISR would not return while
+	 * the pin stays at the trigger level. So the quiesce callback replaces the driver's GPIO
+	 * callback until the end of this function. If the driver's GPIO callback is not registered,
+	 * the swap fails and the function goes on without the quiesce callback. */
+	gpio_init_callback(&prv_quiesce_event_cb, prv_quiesce_event_callback, BIT(cfg->event.pin));
+	int swap_err = prv_swap_event_callback(&data->event_cb, &prv_quiesce_event_cb);
+	if (swap_err != 0) {
+		err = swap_err;
 	}
 	struct k_work_sync timer_sync;
 	struct k_work_sync radio_sync;
@@ -569,14 +621,17 @@ int smtc_modem_hal_quiesce_radio(void)
 	 * above guarantee that no running callback can set it again. */
 	prv_skip_next_radio_irq = false;
 	lr11xx_board_attach_interrupt(prv_lr11xx_dev, NULL);
-	if (!removed && gpio_add_callback(cfg->event.port, &data->event_cb)) {
-		err = -EIO;
-	}
 	if (gpio_pin_interrupt_configure_dt(&cfg->event, GPIO_INT_DISABLE)) {
 		err = -EIO;
 	}
 	if (lr11xx_system_set_standby(prv_lr11xx_dev, LR11XX_SYSTEM_STANDBY_CFG_RC) ||
 	    lr11xx_system_clear_irq_status(prv_lr11xx_dev, LR11XX_SYSTEM_IRQ_ALL_MASK)) {
+		err = -EIO;
+	}
+	/* The cancels are done, the HAL drops new LBM callbacks and the event pin interrupt is
+	 * disabled, so the driver's GPIO callback cannot queue LR11xx event work once it is back.
+	 * After a failed first swap there is nothing to swap back. */
+	if (swap_err == 0 && prv_swap_event_callback(&prv_quiesce_event_cb, &data->event_cb) != 0) {
 		err = -EIO;
 	}
 	return err ? -EIO : 0;

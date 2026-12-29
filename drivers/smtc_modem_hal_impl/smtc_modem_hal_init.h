@@ -125,6 +125,9 @@ void smtc_modem_hal_irq_reset_radio_irq(void);
  * of them end in smtc_modem_hal_enable_modem_irq(), which enables the LR11xx event pin interrupt
  * again. Make sure that no LBM function runs in parallel with this function, for example by calling
  * this function, smtc_modem_hal_irq_reset_radio_irq() and all LBM functions from the same thread.
+ * Do not drive the LR11xx or add or remove GPIO callbacks on the GPIO port of its event pin in
+ * parallel with this function either. Until it returns, the function keeps its own GPIO callback in
+ * place of the one of the LR11xx driver.
  *
  * The HAL drops the timer and radio IRQ callbacks of LBM until
  * smtc_modem_hal_irq_reset_radio_irq() or smtc_modem_init() runs. To hand the radio back, clear
