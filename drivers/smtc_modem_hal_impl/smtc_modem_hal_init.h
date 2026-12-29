@@ -101,8 +101,19 @@ void smtc_modem_hal_init(const struct device *lr11xx, struct smtc_modem_hal_cb *
  */
 void smtc_modem_hal_irq_reset_radio_irq(void);
 
+#ifdef CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE
+
 /* Quiesce deferred modem radio/timer callbacks and confirm chip standby. */
 int smtc_modem_hal_quiesce_radio(void);
+
+#else
+
+/* Without the option the HAL has no such function. A call stops the build with this message.
+ * The __error__ spelling cannot collide with an application macro named error. */
+int smtc_modem_hal_quiesce_radio(void) __attribute__((
+	__error__("enable CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE to use this function")));
+
+#endif /* CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE */
 
 #ifdef __cplusplus
 }

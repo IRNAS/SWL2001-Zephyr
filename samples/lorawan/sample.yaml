@@ -9,3 +9,6 @@ common:
     - nrf52840dk_nrf52840
 tests:
   sample.lorawan: {}
+  sample.lorawan.radio_quiesce:
+    extra_configs:
+      - CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE=y

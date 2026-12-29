@@ -58,7 +58,6 @@ K_WORK_DEFINE(prv_smtc_modem_hal_timer_work, prv_smtc_modem_hal_timer_work_handl
 static void *prv_smtc_modem_hal_radio_irq_context;
 static void (*prv_smtc_modem_hal_radio_irq_callback)(void *context);
 static bool prv_skip_next_radio_irq;
-static atomic_t prv_radio_quiescing;
 
 /* ------------ Initialization ------------
  *
@@ -169,7 +168,7 @@ uint32_t smtc_modem_hal_get_radio_irq_timestamp_in_100us(void)
 }
 
 /* ------------ Timer management ------------*/
-
+#ifndef CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE /* The quiesce variants are further down. */
 /**
  * @brief Called when the prv_smtc_modem_hal_timer_work is submitted.
  *
@@ -179,9 +178,7 @@ static void prv_smtc_modem_hal_timer_work_handler(struct k_work *work)
 {
 	ARG_UNUSED(work);
 
-	if (!atomic_get(&prv_radio_quiescing)) {
-		prv_smtc_modem_hal_timer_callback(prv_smtc_modem_hal_timer_context);
-	}
+	prv_smtc_modem_hal_timer_callback(prv_smtc_modem_hal_timer_context);
 }
 
 /**
@@ -193,13 +190,13 @@ static void prv_smtc_modem_hal_timer_handler(struct k_timer *timer)
 {
 	ARG_UNUSED(timer);
 
-	if (prv_modem_irq_enabled && !atomic_get(&prv_radio_quiescing)) {
+	if (prv_modem_irq_enabled) {
 		/* We have to execute this from a thread and not from irq since SPI transactions to
 		 * lr11xx may be performed. */
 		k_work_submit(&prv_smtc_modem_hal_timer_work);
 	}
 };
-
+#endif /* !CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE */
 void smtc_modem_hal_start_timer(const uint32_t milliseconds, void (*callback)(void *context),
 				void *context)
 {
@@ -440,6 +437,50 @@ int32_t smtc_modem_hal_get_signed_random_nb_in_range(const int32_t val_1, const 
 
 /* ------------ Radio env management ------------*/
 
+#ifdef CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE
+
+/* Set by smtc_modem_hal_quiesce_radio(). Cleared by smtc_modem_hal_irq_reset_radio_irq() and
+ * smtc_modem_hal_irq_config_radio_irq(). While it is set, the HAL drops the timer and radio event
+ * callbacks of the modem stack. */
+static atomic_t prv_radio_quiescing;
+
+/* These two timer handlers replace the ones in the timer management section and add the
+ * prv_radio_quiescing check. The handlers there stay as they are and no line above the assert in
+ * smtc_modem_hal_assert_fail() moves, so a build without this option compiles to the v1.5.0
+ * object code, including the line numbers that its asserts print. */
+
+/**
+ * @brief Called when the prv_smtc_modem_hal_timer_work is submitted.
+ *
+ * Calls the callback that was requested by the smtc modem stack, unless the radio is quiesced.
+ */
+static void prv_smtc_modem_hal_timer_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	if (!atomic_get(&prv_radio_quiescing)) {
+		prv_smtc_modem_hal_timer_callback(prv_smtc_modem_hal_timer_context);
+	}
+}
+
+/**
+ * @brief Called when the prv_smtc_modem_hal_timer expires.
+ *
+ * Submits the prv_smtc_modem_hal_timer_work to handle the callback, unless the radio is quiesced.
+ */
+static void prv_smtc_modem_hal_timer_handler(struct k_timer *timer)
+{
+	ARG_UNUSED(timer);
+
+	if (prv_modem_irq_enabled && !atomic_get(&prv_radio_quiescing)) {
+		/* We have to execute this from a thread and not from irq since SPI transactions to
+		 * lr11xx may be performed. */
+		k_work_submit(&prv_smtc_modem_hal_timer_work);
+	}
+}
+
+#endif /* CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE */
+
 /**
  * @brief Called when the lr11xx event pin interrupt is triggered.
  *
@@ -450,9 +491,11 @@ int32_t smtc_modem_hal_get_signed_random_nb_in_range(const int32_t val_1, const 
  */
 void prv_lr11xx_event_cb(const struct device *dev)
 {
+#ifdef CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE
 	if (atomic_get(&prv_radio_quiescing)) {
 		return;
 	}
+#endif /* CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE */
 	/* This logic is based on our understanding of section 5.24 of the porting guide.
 	 * NOTE:
 	 * In simple (init, join, uplink) tests smtc_modem_hal_radio_irq_clear_pending is
@@ -472,7 +515,9 @@ void prv_lr11xx_event_cb(const struct device *dev)
 
 void smtc_modem_hal_irq_config_radio_irq(void (*callback)(void *context), void *context)
 {
+#ifdef CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE
 	atomic_clear(&prv_radio_quiescing);
+#endif /* CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE */
 	/* save callback function and context */
 	prv_smtc_modem_hal_radio_irq_context = context;
 	prv_smtc_modem_hal_radio_irq_callback = callback;
@@ -484,12 +529,15 @@ void smtc_modem_hal_irq_config_radio_irq(void (*callback)(void *context), void *
 
 void smtc_modem_hal_irq_reset_radio_irq(void)
 {
+#ifdef CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE
 	atomic_clear(&prv_radio_quiescing);
+#endif /* CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE */
 	lr11xx_board_disable_interrupt(prv_lr11xx_dev);
 	lr11xx_board_attach_interrupt(prv_lr11xx_dev, prv_lr11xx_event_cb);
 	lr11xx_board_enable_interrupt(prv_lr11xx_dev);
 }
 
+#ifdef CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE
 /* Thread-only handover barrier. RangerEdge uses the board's system workqueue.
  * Drain both callback sources before a new owner can configure the chip. */
 int smtc_modem_hal_quiesce_radio(void)
@@ -535,6 +583,7 @@ int smtc_modem_hal_quiesce_radio(void)
 	return -ENOTSUP;
 #endif
 }
+#endif /* CONFIG_LORA_BASICS_MODEM_RADIO_QUIESCE */
 
 void smtc_modem_hal_radio_irq_clear_pending(void)
 {
